@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EEL 4664 Joint PID Simulator</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf2f6;color:#12283a;font:16px system-ui,sans-serif}main{max-width:1100px;margin:auto;padding:30px 18px}header{border-bottom:3px solid #00796f;margin-bottom:22px}header small{color:#007368;font-weight:700}h1{margin:5px 0 17px;font-size:clamp(25px,5vw,42px)}h2{font-size:18px;margin:0 0 12px}.layout{display:grid;grid-template-columns:290px minmax(0,1fr);gap:16px}.card{background:white;border:1px solid #d3dfe8;border-radius:12px;padding:17px;margin-bottom:14px}label{display:block;font-size:14px;margin:8px 0}input,select,button{font:inherit}input[type=number],select{width:100%;display:block;margin-top:4px;padding:7px;border:1px solid #8298a8;border-radius:5px;background:white;color:#12283a}.gains{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}button{padding:7px 11px;border:1px solid #8298a8;border-radius:5px;background:white;color:#12283a;cursor:pointer}button.primary{background:#006b61;color:white;border-color:#006b61;width:100%;margin-top:10px}button:disabled{opacity:.5;cursor:default}.buttons{display:flex;gap:6px;flex-wrap:wrap}canvas{display:block;width:100%}#plot{height:265px}#arm{height:205px}input[type=range]{width:100%;accent-color:#00796f}.muted{color:#435b6d;font-size:14px}.formula{overflow-wrap:anywhere;font-family:ui-monospace,monospace;font-size:14px}output{display:block;font-variant-numeric:tabular-nums}a{color:#006b61}[hidden]{display:none!important}@media(max-width:710px){.layout{grid-template-columns:1fr}}
+</style>
+</head>
+<body><main>
+<header><small>EEL 4664 · ROBOT MOTION CONTROL</small><h1>Joint PID Simulator</h1></header>
+<div class="layout">
+<aside>
+<form id="controls" class="card">
+<h2>Controller</h2>
+<div class="buttons">
+<button type="button" data-gains="6,0,0">P</button>
+<button type="button" data-gains="6,3,0">PD</button>
+<button type="button" data-gains="6,3,3">PID</button>
+</div>
+<div class="gains">
+<label>K<sub>p</sub><input id="kp" type="number" min="0" max="100" step="any" value="6" required></label>
+<label>K<sub>d</sub><input id="kd" type="number" min="0" max="100" step="any" value="3" required></label>
+<label>K<sub>i</sub><input id="ki" type="number" min="0" max="100" step="any" value="0" required></label>
+</div>
+<p class="muted">Controller uses radians and outputs torque in N·m.</p>
+<label>Plant<select id="plant"><option value="0">Gravity off</option><option value="2">Gravity on</option></select></label>
+<label>Initial angle (°)<input id="initial" type="number" min="-180" max="180" step="any" value="30" required></label>
+<label>Target angle (°)<input id="target" type="number" min="-180" max="180" step="any" value="60" required></label>
+<label>Plot duration (s)<input id="duration" type="number" min="1" max="60" step="any" value="12" required></label>
+<button class="primary">Run simulation</button>
+</form>
+<section class="card"><h2>Try in class</h2><ol>
+<li>With gravity off, compare P and PD. Which settles faster?</li>
+<li>Turn gravity on. Compare PD and PID. Which holds the target more closely?</li>
+<li>With gravity off, try K<sub>p</sub> = 6, K<sub>d</sub> = 0, K<sub>i</sub> = 4. Predict stability before running.</li>
+</ol></section>
+</aside>
+<div>
+<section class="card"><h2>Joint angle error</h2><canvas id="plot" role="img" aria-label="Angle error versus time"></canvas><output id="metrics" class="muted"></output></section>
+<section class="card"><h2>Joint motion</h2><canvas id="arm" role="img" aria-label="Animated joint with dashed target link and solid actual link"></canvas>
+<p class="muted">Solid line shows actual angle. Dashed line shows target. Positive angles are counterclockwise from horizontal.</p>
+<div class="buttons"><button id="play" type="button">Play</button><button id="restart" type="button">Reset playback</button></div>
+<label>Simulation time <input id="scrub" type="range" min="0" value="0" step="0.01"></label>
+<output id="state"></output></section>
+<section class="card"><h2>Model and error dynamics</h2>
+<p class="formula">e = θ<sub>d</sub> − θ<br>τ = K<sub>p</sub>e + K<sub>d</sub>ė + K<sub>i</sub>z, &nbsp; ż = e<br>Mθ̈ + bθ̇ + G cos θ = τ</p>
+<p class="muted">M = 1 kg·m², b = 0.5 N·m·s/rad, and G = mgr is 0 or 2 N·m. The link starts at rest with z = 0. The target stays constant after t = 0, so ė = −θ̇. This treats the target change as an initial error and excludes the derivative kick. Torque is ideal and unlimited.</p>
+<p id="errorEquation" class="formula"></p><output id="stability"></output>
+<p class="muted"><a href="https://modernrobotics.northwestern.edu/nu-gm-book-resource/11-4-motion-control-with-torque-or-force-inputs-part-1-of-3/">Modern Robotics §11.4 · Motion Control with Torque or Force Inputs</a></p>
+</section>
+</div></div></main>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const radians = Math.PI / 180;
+const inertia = 1, damping = 0.5;
+let samples = [], time = 0, frame = null, previousTime = null;
+
+function simulate({kp, kd, ki, gravity, initial, target, duration}) {
+  const stepCount = Math.ceil(duration * 500);
+  const dt = duration / stepCount;
+  let state = [initial, 0, 0];
+  const rows = [];
+  const torque = ([angle, velocity, integral]) =>
+    kp * (target - angle) - kd * velocity + ki * integral;
+  const derivative = state => {
+    const [angle, velocity] = state;
+    return [velocity, (torque(state) - damping * velocity - gravity * Math.cos(angle)) / inertia, target - angle];
+  };
+  const advance = (state, slope, step) => state.map((value, i) => value + step * slope[i]);
+  for (let i = 0; i <= stepCount; i++) {
+    const angle = state[0];
+    rows.push({t: i * dt, angle: angle / radians, target: target / radians,
+      error: (target - angle) / radians, torque: torque(state)});
+    if (i === stepCount || Math.abs(angle / radians) > 1e5) break;
+    const a = derivative(state);
+    const b = derivative(advance(state, a, dt / 2));
+    const c = derivative(advance(state, b, dt / 2));
+    const d = derivative(advance(state, c, dt));
+    state = state.map((value, j) => value + dt * (a[j] + 2*b[j] + 2*c[j] + d[j]) / 6);
+  }
+  return rows;
+}
+
+function canvas(id) {
+  const element = byId(id);
+  const {width, height} = element.getBoundingClientRect();
+  const scale = window.devicePixelRatio || 1;
+  element.width = Math.round(width * scale);
+  element.height = Math.round(height * scale);
+  const ctx = element.getContext("2d");
+  ctx.scale(scale, scale);
+  ctx.font = "12px system-ui";
+  ctx.fillStyle = "#435b6d";
+  return {ctx, width, height};
+}
+
+function line(ctx, points, color, width = 1, dash = []) {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.setLineDash(dash);
+  ctx.beginPath();
+  points.forEach(([x,y], i) => i ? ctx.lineTo(x,y) : ctx.moveTo(x,y));
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function drawPlot() {
+  const {ctx, width, height} = canvas("plot");
+  const left = 65, right = width - 15, top = 20, bottom = height - 36;
+  const finalTime = samples.at(-1).t;
+  const axisTime = Math.max(0.01, finalTime);
+  const errors = samples.map(row => row.error);
+  const low = Math.min(-1, ...errors), high = Math.max(1, ...errors);
+  const padding = (high - low) * 0.07;
+  const min = low - padding, max = high + padding;
+  const x = t => left + t / axisTime * (right - left);
+  const y = error => bottom - (error - min) / (max - min) * (bottom - top);
+  ctx.fillText("e (°)", 4, 12);
+  ctx.textAlign = "right";
+  for (let i = 0; i <= 4; i++) {
+    const value = min + i * (max - min) / 4;
+    line(ctx, [[left,y(value)],[right,y(value)]], "#dce5eb");
+    ctx.fillText(value.toFixed(Math.abs(value) < 100 ? 1 : 0), left - 7, y(value) + 4);
+  }
+  ctx.textAlign = "center";
+  for (let i = 0; i <= 4; i++) {
+    const t = i * axisTime / 4;
+    ctx.fillText(t.toFixed(axisTime < 1 ? 2 : 1), x(t), bottom + 17);
+  }
+  ctx.fillText("Time (s)", (left + right) / 2, height - 3);
+  line(ctx, [[left,y(0)],[right,y(0)]], "#607789", 1, [5,4]);
+  line(ctx, samples.map(row => [x(row.t),y(row.error)]), "#00796f", 2.5);
+  line(ctx, [[x(time),top],[x(time),bottom]], "#a04d19", 1, [3,3]);
+}
+
+function draw() {
+  const last = samples.at(-1);
+  const index = Math.min(samples.length - 1, Math.round(time / last.t * (samples.length - 1)));
+  const row = samples[index || 0];
+  drawPlot();
+  const {ctx, width, height} = canvas("arm");
+  const cx = width / 2, cy = height / 2, length = Math.min(width * 0.4, height * 0.39);
+  const endpoint = angle => [cx + length * Math.cos(angle * radians), cy - length * Math.sin(angle * radians)];
+  line(ctx, [[cx-length,cy],[cx+length,cy]], "#a8bac6", 1);
+  line(ctx, [[cx,cy],endpoint(row.angle)], "#00796f", 8);
+  line(ctx, [[cx,cy],endpoint(row.target)], "#a04d19", 3, [7,5]);
+  ctx.beginPath();
+  ctx.arc(cx,cy,7,0,2*Math.PI);
+  ctx.fillStyle = "#12283a";
+  ctx.fill();
+  byId("scrub").value = time;
+  byId("state").textContent = `t = ${row.t.toFixed(2)} s  |  θ = ${row.angle.toFixed(2)}°  |  e = ${row.error.toFixed(2)}°  |  τ = ${row.torque.toFixed(2)} N·m`;
+}
+
+function pause() {
+  if (frame !== null) cancelAnimationFrame(frame);
+  frame = null;
+  previousTime = null;
+  byId("play").textContent = "Play";
+}
+
+function tick(now) {
+  if (previousTime !== null) time = Math.min(samples.at(-1).t, time + (now - previousTime)/1000);
+  previousTime = now;
+  draw();
+  if (time < samples.at(-1).t) frame = requestAnimationFrame(tick);
+  else pause();
+}
+
+function run() {
+  if (!byId("controls").reportValidity()) return;
+  pause();
+  const value = id => Number(byId(id).value);
+  const kp = value("kp"), kd = value("kd"), ki = value("ki"), gravity = value("plant");
+  const duration = value("duration");
+  samples = simulate({kp,kd,ki,gravity,duration, initial:value("initial")*radians, target:value("target")*radians});
+  const last = samples.at(-1);
+  time = 0;
+  byId("scrub").max = last.t;
+  byId("metrics").textContent = `Error at ${last.t.toFixed(2)} s = ${last.error.toFixed(2)}°` +
+    (last.t < duration - 0.001 ? " · Stopped after the angle exceeded 100,000°." : "");
+  byId("errorEquation").textContent = gravity ?
+    "Më + (b + Kd)ė + Kp e + Ki z = G cos(θd − e)" :
+    ki === 0 ? "Më + (b + Kd)ė + Kp e = 0" :
+    "M e⃛ + (b + Kd)ë + Kp ė + Ki e = 0";
+  let criterion;
+  if (gravity) criterion = "Gravity gives a nonlinear error equation. Evaluate the response at the chosen target and gains.";
+  else if (ki === 0) {
+    const margin = (damping + kd)**2 - 4*inertia*kp;
+    criterion = kp === 0 ? "With Kp = 0 there is no restoring term for position." :
+      `Stable · ${Math.abs(margin) < 1e-9 ? "critically damped" : margin < 0 ? "underdamped" : "overdamped"}`;
+  } else {
+    const lhs = (damping + kd) * kp, rhs = inertia * ki;
+    const classification = Math.abs(lhs - rhs) < 1e-9 ? "Stability boundary" : lhs > rhs ? "Stable" : "Unstable";
+    criterion = `${classification} · Routh–Hurwitz requires (b + Kd)Kp > MKi. Here the two sides are ${lhs.toPrecision(4)} and ${rhs.toPrecision(4)}.`;
+  }
+  byId("stability").textContent = criterion;
+  draw();
+}
+
+byId("controls").addEventListener("submit", event => {event.preventDefault(); run();});
+document.querySelectorAll("[data-gains]").forEach(button => button.addEventListener("click", () => {
+  button.dataset.gains.split(",").forEach((value, i) => byId(["kp","kd","ki"][i]).value = value);
+  run();
+}));
+byId("play").addEventListener("click", () => {
+  if (frame !== null) {pause(); return;}
+  if (time >= samples.at(-1).t) time = 0;
+  byId("play").textContent = "Pause";
+  frame = requestAnimationFrame(tick);
+});
+byId("restart").addEventListener("click", () => {pause(); time = 0; draw();});
+byId("scrub").addEventListener("input", event => {pause(); time = Number(event.target.value); draw();});
+window.addEventListener("resize", draw);
+run();
+</script>
+</body></html>
