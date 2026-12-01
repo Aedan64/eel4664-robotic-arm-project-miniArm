@@ -2,6 +2,7 @@
 
 ## Video Demonstrations
 
+- [MatLab Simulation] (https://youtu.be/7OFzF6CImfo)
 - [XYZ Movement Demonstration](https://youtube.com/shorts/npl8goMFyYw)
 - [Pick and Place Demonstration] (https://youtube.com/shorts/61CJCUX68T4?feature=share)
 
